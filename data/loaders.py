@@ -13,7 +13,7 @@ Both datasets return samples as dicts with a common contract:
 Typical use (training the static autoencoder baseline on normal data):
 
     from torch.utils.data import DataLoader
-    from data.loaders import MIMIIDataset
+    from data.loaders import MIMIIDataset, SKABDataset
 
     ds = MIMIIDataset(
         root="/content/drive/MyDrive/qlr-1d-anomaly/preprocessed/mimii",
@@ -149,6 +149,15 @@ class SKABDataset(Dataset):
     SKAB is small (~35 files, tens of MB), so every file is loaded into RAM
     at init to keep __getitem__ fast.
 
+    Per-channel standardization (`normalize=True`):
+        SKAB sensor columns are in native physical units with wildly different
+        scales (temperature °C vs voltage V vs flow rate), which causes MSE
+        to be dominated by whichever channel has the largest range. We fit
+        per-channel mean/std on the `anomaly-free` subset only (unambiguously
+        normal, no leakage from windows that will later be labelled abnormal)
+        and apply (x - mean) / std in __getitem__. The computed stats are
+        exposed as self.mean and self.std for inspection and serialization.
+
     Args:
         root: path to the preprocessed SKAB folder on Drive.
         window_size: timesteps per window.
@@ -159,6 +168,8 @@ class SKABDataset(Dataset):
         subsets: optional whitelist of top-level SKAB subfolders
             (e.g. ["anomaly-free", "valve1"]). None = all.
         transform: optional callable applied to each window before return.
+        normalize: if True (default), apply per-channel standardization
+            using stats from the anomaly-free subset.
     """
 
     def __init__(
@@ -169,11 +180,13 @@ class SKABDataset(Dataset):
         normal_only: bool = False,
         subsets: Optional[Sequence[str]] = None,
         transform: Optional[Callable] = None,
+        normalize: bool = True,
     ):
         self.root = Path(root)
         self.window_size = window_size
         self.stride = stride if stride is not None else window_size
         self.transform = transform
+        self.normalize = normalize
 
         if not self.root.exists():
             raise FileNotFoundError(f"SKAB root not found: {self.root}")
@@ -201,6 +214,16 @@ class SKABDataset(Dataset):
                 "anomaly": sample.get("anomaly"),  # may be None for anomaly-free
                 "path": p,
             })
+
+        # Fit normalization stats on the anomaly-free subset.
+        # Done BEFORE window index construction so labels / stats are consistent
+        # even if the caller passes subsets=[...] that excludes anomaly-free
+        # at eval time (stats still come from the known-good baseline).
+        if self.normalize:
+            self.mean, self.std = self._compute_norm_stats()
+        else:
+            self.mean = None
+            self.std = None
 
         # Build the window index: (file_idx, window_start, window_label).
         # Pre-computing labels lets us filter normal_only upfront.
@@ -231,6 +254,64 @@ class SKABDataset(Dataset):
                 f"normal_only={normal_only}, subsets={subsets})"
             )
 
+    # ------------------------------------------------------------------
+    # Normalization
+    # ------------------------------------------------------------------
+
+    def _compute_norm_stats(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Compute per-channel (mean, std) over ALL timesteps in the
+        'anomaly-free' subset. Returns (n_channels,)-shaped tensors.
+
+        Why anomaly-free only:
+          - All timesteps are guaranteed normal (unambiguous).
+          - Mirrors how a deployed system would fit normalization: on a
+            known-good baseline recording, then applied forever.
+          - No train/eval leakage: stats never see abnormal windows or
+            the valve1/valve2/other subsets that drive evaluation.
+        """
+        # Scan the already-loaded files (not disk) — reuses what's in RAM.
+        anomaly_free_chunks = []
+        for f in self.files:
+            # Subset = first path component relative to root
+            subset = f["path"].relative_to(self.root).parts[0]
+            if subset == "anomaly-free":
+                anomaly_free_chunks.append(f["data"])
+
+        if not anomaly_free_chunks:
+            raise RuntimeError(
+                "normalize=True but no 'anomaly-free' subset found under "
+                f"{self.root}. Options: pass subsets=['anomaly-free', ...] "
+                "to include it, or pass normalize=False to skip normalization."
+            )
+
+        # Concatenate along time axis: (n_channels, total_timesteps)
+        combined = torch.cat(anomaly_free_chunks, dim=1)
+
+        mean = combined.mean(dim=1)
+        std = combined.std(dim=1)
+
+        # Guard against degenerate channels (constant signal → std = 0).
+        # Replacing std<eps with 1.0 keeps division safe; such channels
+        # effectively become (x - mean) with unit scale.
+        eps = 1e-6
+        std = torch.where(std < eps, torch.ones_like(std), std)
+
+        return mean, std
+
+    def get_norm_stats(self) -> Optional[dict]:
+        """Return the fitted normalization stats (or None if disabled)."""
+        if not self.normalize:
+            return None
+        return {
+            "mean": self.mean.clone(),
+            "std": self.std.clone(),
+        }
+
+    # ------------------------------------------------------------------
+    # Dataset interface
+    # ------------------------------------------------------------------
+
     def __len__(self) -> int:
         return len(self.windows)
 
@@ -238,6 +319,10 @@ class SKABDataset(Dataset):
         fi, start, label = self.windows[idx]
         f = self.files[fi]
         data = f["data"][:, start:start + self.window_size]
+
+        if self.normalize:
+            # Broadcast (n_channels,) stats across the time axis.
+            data = (data - self.mean.unsqueeze(1)) / self.std.unsqueeze(1)
 
         if self.transform is not None:
             data = self.transform(data)
@@ -279,17 +364,28 @@ if __name__ == "__main__":
 
     print()
     print("=" * 60)
-    print("SKAB")
+    print("SKAB (normalized)")
     print("=" * 60)
-    ds = SKABDataset(SKAB_ROOT, window_size=256, normal_only=True)
+    ds = SKABDataset(SKAB_ROOT, window_size=256, normal_only=True, normalize=True)
     print(f"  normal windows: {len(ds)}")
+    print(f"  per-channel mean (fitted on anomaly-free):")
+    for i, m in enumerate(ds.mean.tolist()):
+        print(f"    ch{i}: mean={m:9.3f}  std={ds.std[i].item():9.3f}")
     sample = ds[0]
-    print(f"  sample data shape: {tuple(sample['data'].shape)}")
-    print(f"  sample label:      {sample['label']}")
-    print(f"  sample subset:     {sample['subset']}")
+    print(f"  sample data shape:    {tuple(sample['data'].shape)}")
+    print(f"  sample data range:    [{sample['data'].min():.3f}, {sample['data'].max():.3f}]")
+    print(f"  sample data mean/std: {sample['data'].mean():.3f}, {sample['data'].std():.3f}")
+    print(f"  sample label:         {sample['label']}")
+    print(f"  sample subset:        {sample['subset']}")
 
     print()
-    ds_all = SKABDataset(SKAB_ROOT, window_size=256, normal_only=False)
+    ds_all = SKABDataset(SKAB_ROOT, window_size=256, normal_only=False, normalize=True)
     n_normal = sum(1 for (_, _, lbl) in ds_all.windows if lbl == 0)
     n_abnormal = len(ds_all) - n_normal
     print(f"  all windows: {len(ds_all)} (normal={n_normal}, abnormal={n_abnormal})")
+
+    print()
+    print("Sanity check: disabling normalize=False should recover original SKAB scale")
+    ds_unnorm = SKABDataset(SKAB_ROOT, window_size=256, normal_only=True, normalize=False)
+    sample_unnorm = ds_unnorm[0]
+    print(f"  unnormalized sample range: [{sample_unnorm['data'].min():.3f}, {sample_unnorm['data'].max():.3f}]")

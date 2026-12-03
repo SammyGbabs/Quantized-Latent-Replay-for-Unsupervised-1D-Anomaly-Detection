@@ -163,15 +163,29 @@ def fit_ncm_from_pretrain(
     pretrain_ds,
     device: str,
     batch_size: int = 64,
+    signal: str = "recon_error",
 ) -> np.ndarray:
     """
-    Run the frozen encoder over the pretrain dataset and return mean-pooled
-    L2-normalized latents as a (N, latent_channels) numpy array. Used to
-    cold-start NCM.
+    Run the frozen encoder over the pretrain dataset and return the NCM
+    initialization signal as a (N, D) numpy array.
+
+    signal options:
+      - "recon_error" (PRIMARY, 2026-12-03):
+          Per-sample reconstruction MSE as shape (N, 1). Chosen because
+          reconstruction AE bottleneck latents project OOD inputs onto the
+          in-distribution manifold (small latent distance for pump/valve
+          when AE was pretrained on fan), while reconstruction error
+          correctly rises when the decoder fails. See log §3 (updated
+          2026-12-03) for the empirical justification.
+      - "latent" (ABLATION):
+          L2-normalized mean-pooled bottleneck latents of shape
+          (N, latent_channels). Kept as an ablation variant — reports
+          the standard classification-trained QLR signal, which fails
+          on reconstruction-AE latents in our unsupervised setting.
     """
     model.eval()
     model.to(device)
-    all_latents = []
+    all_signals = []
 
     with torch.no_grad():
         batch_tensors = []
@@ -180,11 +194,25 @@ def fit_ncm_from_pretrain(
             batch_tensors.append(sample["data"])
             if len(batch_tensors) == batch_size or i == len(pretrain_ds) - 1:
                 x = torch.stack(batch_tensors).to(device)
-                z = model.encode_for_ncm(x)
-                all_latents.append(z.cpu().numpy())
+
+                if signal == "latent":
+                    s = model.encode_for_ncm(x).cpu().numpy()
+                elif signal == "recon_error":
+                    # Use the model's own forward() so crop/pad handling
+                    # matches the streaming loop exactly.
+                    x_hat = model(x)
+                    err = reconstruction_error(x, x_hat).cpu().numpy()  # (B,)
+                    s = err.reshape(-1, 1).astype(np.float32)           # (B, 1)
+                else:
+                    raise ValueError(
+                        f"Unknown ncm_signal: {signal!r}. "
+                        "Expected 'recon_error' or 'latent'."
+                    )
+
+                all_signals.append(s)
                 batch_tensors = []
 
-    return np.concatenate(all_latents, axis=0)
+    return np.concatenate(all_signals, axis=0)
 
 
 # -------------------------------------------------------------------
@@ -426,12 +454,16 @@ def run(args):
         print(f"Buffer: capacity={args.buffer_capacity}, bits={args.bit_width}, "
               f"policy={args.replay_policy}, memory={buffer.memory_bytes/1024:.1f} KB")
 
-        # Cold-start NCM from pretrain latents (primary method per log §3)
-        pretrain_latents = fit_ncm_from_pretrain(
-            model, pretrain_ds, device, batch_size=args.batch_size
+        # Cold-start NCM from pretrain signal (primary: recon_error per log §3,
+        # updated 2026-12-03 after smoke test v2 showed latent-distance signal
+        # is weak on reconstruction AEs — pump/valve project onto fan manifold).
+        pretrain_signals = fit_ncm_from_pretrain(
+            model, pretrain_ds, device,
+            batch_size=args.batch_size,
+            signal=args.ncm_signal,
         )
         ncm = NCMDiscriminator.cold_start(
-            pretrain_latents,
+            pretrain_signals,
             novelty_threshold=args.ncm_novelty_threshold,
             min_count=args.ncm_min_count,
             consistency_window=args.ncm_consistency_window,
@@ -439,8 +471,10 @@ def run(args):
             max_pending=args.ncm_max_pending,
             use_leaky_decay=(not args.ncm_hard_reset),
         )
-        print(f"NCM: cold_start from {len(pretrain_latents)} pretrain latents, "
-              f"initial_radius={ncm._radii[0]:.4f}, memory={ncm.memory_bytes/1024:.1f} KB")
+        print(f"NCM: cold_start from {len(pretrain_signals)} pretrain "
+              f"{args.ncm_signal} values (shape {pretrain_signals.shape}), "
+              f"initial_radius={ncm._radii[0]:.4f}, "
+              f"memory={ncm.memory_bytes/1024:.1f} KB")
 
     # ---- Optimizer (adapts decoder only) ----
     decoder_params = [p for p in model.parameters() if p.requires_grad]
@@ -474,11 +508,14 @@ def run(args):
                     x_hat = torch.nn.functional.pad(x_hat, (0, L_in - x_hat.shape[-1]))
                 err = float(reconstruction_error(x, x_hat).item())
 
-                # NCM input
-                z_pooled = model.encode_for_ncm(x).squeeze(0).cpu().numpy()
+                # NCM input — must match whatever signal NCM was cold-started on.
+                if args.ncm_signal == "latent":
+                    ncm_input = model.encode_for_ncm(x).squeeze(0).cpu().numpy()
+                else:  # "recon_error"
+                    ncm_input = np.array([err], dtype=np.float32)
 
             # NCM decision
-            ncm_result = ncm.observe(z_pooled)
+            ncm_result = ncm.observe(ncm_input)
 
             # Compute AND gate: both recon-error gate and NCM-distance check must pass
             # (ablation axes --gate-recon-only / --gate-ncm-only flip this)
@@ -664,6 +701,17 @@ def main():
     p.add_argument("--gate-percentile", type=float, default=95.0)
 
     # NCM
+    p.add_argument("--ncm-signal", choices=["recon_error", "latent"],
+                   default="recon_error",
+                   help="Signal NCM uses for drift detection. "
+                        "recon_error (primary, 2026-12-03): scalar reconstruction "
+                        "MSE — strong signal because the pretrained decoder fails "
+                        "visibly on unseen regimes. "
+                        "latent (ablation): L2-normalized mean-pooled bottleneck "
+                        "latent — standard in classification-trained QLR but "
+                        "fails on reconstruction AEs because the encoder projects "
+                        "OOD inputs onto the in-distribution manifold. See "
+                        "research log §3 (updated 2026-12-03).")
     p.add_argument("--ncm-novelty-threshold", type=float, default=2.0)
     p.add_argument("--ncm-min-count", type=float, default=20)
     p.add_argument("--ncm-consistency-window", type=float, default=1.5)

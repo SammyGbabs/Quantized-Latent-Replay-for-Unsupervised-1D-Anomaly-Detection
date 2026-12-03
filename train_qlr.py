@@ -462,6 +462,9 @@ def run(args):
             batch_size=args.batch_size,
             signal=args.ncm_signal,
         )
+        # l2_normalize=True for unit-sphere latents (encode_for_ncm output);
+        # l2_normalize=False for scalar recon_error (centroid must retain its
+        # physical magnitude or it collapses to 1.0 and the baseline is lost).
         ncm = NCMDiscriminator.cold_start(
             pretrain_signals,
             novelty_threshold=args.ncm_novelty_threshold,
@@ -470,6 +473,7 @@ def run(args):
             max_clusters=args.ncm_max_clusters,
             max_pending=args.ncm_max_pending,
             use_leaky_decay=(not args.ncm_hard_reset),
+            l2_normalize=(args.ncm_signal == "latent"),
         )
         print(f"NCM: cold_start from {len(pretrain_signals)} pretrain "
               f"{args.ncm_signal} values (shape {pretrain_signals.shape}), "
@@ -714,7 +718,13 @@ def main():
                         "research log §3 (updated 2026-12-03).")
     p.add_argument("--ncm-novelty-threshold", type=float, default=2.0)
     p.add_argument("--ncm-min-count", type=float, default=20)
-    p.add_argument("--ncm-consistency-window", type=float, default=1.5)
+    p.add_argument("--ncm-consistency-window", type=float, default=3.0,
+                   help="MULTIPLIER on reference cluster radius for the "
+                        "coherence gate (as of 2026-12-03 — previously 1.5 "
+                        "absolute). Pending is coherent when max pairwise "
+                        "distance ≤ this × radius_0. 3.0 covers typical "
+                        "within-regime variance for both unit-sphere latents "
+                        "and scalar recon_error. See research log §3.")
     p.add_argument("--ncm-max-clusters", type=int, default=10)
     p.add_argument("--ncm-max-pending", type=int, default=50)
     p.add_argument("--ncm-hard-reset", action="store_true",

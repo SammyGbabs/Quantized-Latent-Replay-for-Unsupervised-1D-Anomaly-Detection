@@ -115,13 +115,24 @@ class NCMDiscriminator:
     DEFAULTS = dict(
         novelty_threshold=2.0,       # "novel" if d > this × nearest.radius
         min_count=20,                 # spawn threshold on pending counter
-        consistency_window=1.5,       # max pairwise distance inside pending
+        consistency_window=3.0,       # MULTIPLIER (not absolute) on reference
+                                      # cluster's radius; pending is coherent if
+                                      # max pairwise distance ≤ this × radius_0.
+                                      # Updated 2026-12-03 from absolute 1.5 to
+                                      # radius-relative 3.0 so coherence scales
+                                      # to any signal (recon_error as well as
+                                      # unit-sphere latents). See log §3.
         w_novel=1.0,                  # pending counter increment on novel obs
         w_normal=1.0,                 # pending counter decay on normal obs
         max_pending=50,               # pending queue cap (ages out oldest)
         max_clusters=10,              # LRU-evicted on new spawn
         radius_percentile=95.0,       # per-cluster radius = this percentile
         min_radius=1e-3,              # floor on radius to avoid degenerate clusters
+        l2_normalize=True,            # True → unit-sphere latents (default,
+                                      # matches encode_for_ncm output).
+                                      # False → raw-scale signal (e.g. scalar
+                                      # recon_error, where magnitude matters
+                                      # and must not be collapsed to 1.0).
     )
 
     def __init__(
@@ -138,6 +149,7 @@ class NCMDiscriminator:
         max_clusters: int = DEFAULTS["max_clusters"],
         radius_percentile: float = DEFAULTS["radius_percentile"],
         min_radius: float = DEFAULTS["min_radius"],
+        l2_normalize: bool = DEFAULTS["l2_normalize"],
         use_leaky_decay: bool = True,     # False → classic hard-reset-on-normal (ablation)
     ):
         self.latent_dim = latent_dim
@@ -150,6 +162,7 @@ class NCMDiscriminator:
         self.max_clusters = max_clusters
         self.radius_percentile = radius_percentile
         self.min_radius = min_radius
+        self.l2_normalize = l2_normalize
         self.use_leaky_decay = use_leaky_decay
 
         # Validate initial state
@@ -160,9 +173,12 @@ class NCMDiscriminator:
                 f"but latent_dim is {latent_dim}"
             )
 
-        # Cluster storage (parallel lists — small so no fancy data structures needed)
-        # Centroids kept L2-normalized for consistency with observation space.
-        c0 = self._l2_normalize(initial_centroid)
+        # Cluster storage (parallel lists — small so no fancy data structures needed).
+        # Centroid is kept on the unit sphere only when l2_normalize=True (matches
+        # L2-normalized observation space). For raw-scale signals (scalar recon
+        # error), normalization would collapse all positive magnitudes to 1.0 and
+        # destroy the mean, so we store the raw centroid instead.
+        c0 = self._maybe_normalize(initial_centroid)
         self._centroids: list[np.ndarray] = [c0]
         self._radii: list[float] = [max(float(initial_radius), self.min_radius)]
         self._member_counts: list[int] = [1]
@@ -206,13 +222,24 @@ class NCMDiscriminator:
         if latents.ndim != 2:
             raise ValueError(f"latents must be (N, D); got {latents.shape}")
 
+        # Resolve l2_normalize before using it (don't .pop() it — the
+        # constructor still needs it so it knows how to handle future updates).
+        l2_normalize = kwargs.get("l2_normalize", cls.DEFAULTS["l2_normalize"])
+
         centroid = latents.mean(axis=0)
-        # L2-normalize so we live on the unit sphere alongside the obs
-        centroid = cls._l2_normalize(centroid)
+        if l2_normalize:
+            # Unit-sphere alignment with the L2-normalized observations.
+            centroid = cls._l2_normalize(centroid)
+        # else: keep the raw mean so magnitude information is preserved
+        # (required for scalar recon_error signals where the centroid IS
+        # the baseline value we're measuring deviations from).
 
         # Initial radius = p95 of training-point distances from centroid.
         distances = np.linalg.norm(latents - centroid, axis=1)
-        radius = float(np.percentile(distances, kwargs.pop("radius_percentile", cls.DEFAULTS["radius_percentile"])))
+        radius = float(np.percentile(
+            distances,
+            kwargs.pop("radius_percentile", cls.DEFAULTS["radius_percentile"]),
+        ))
 
         return cls(
             latent_dim=latents.shape[1],
@@ -463,11 +490,11 @@ class NCMDiscriminator:
     def _update_cluster(self, cid: int, latent: np.ndarray, distance: float) -> None:
         """
         Online update: centroid becomes the running mean of its members,
-        then re-L2-normalized (so it stays on the unit sphere).
+        re-normalized only if l2_normalize=True (unit-sphere mode).
         Radius uses an EWMA of distances (approximates the p95 cheaply).
         """
         n = self._member_counts[cid]
-        self._centroids[cid] = self._l2_normalize(
+        self._centroids[cid] = self._maybe_normalize(
             (self._centroids[cid] * n + latent) / (n + 1)
         )
         self._member_counts[cid] = n + 1
@@ -504,9 +531,16 @@ class NCMDiscriminator:
 
     def _pending_is_coherent(self) -> bool:
         """
-        Coherence gate: all pairs of pending observations within
-        `consistency_window` of each other. Prevents spawn on scattered
-        outliers that merely accumulate in count.
+        Coherence gate: pending observations must cluster together, encoded
+        as max pairwise distance ≤ `consistency_window × reference_radius`.
+
+        The reference radius is the maximum existing cluster radius, so the
+        bound scales with the typical "cluster diameter" of the problem.
+        A pending queue whose own spread fits within a few existing-cluster
+        diameters looks like a sustained new regime; one whose spread is
+        many cluster-diameters wide looks like scattered anomalies and is
+        refused — exactly the double-gate intent, but now scale-invariant
+        across signal types (unit-sphere latents vs scalar recon error).
         """
         if len(self._pending) < 2:
             return True
@@ -515,7 +549,13 @@ class NCMDiscriminator:
         # Pairwise distance matrix via broadcasting. O(M^2 D); M≤max_pending so small.
         diffs = P[:, np.newaxis, :] - P[np.newaxis, :, :]
         pair_dists = np.linalg.norm(diffs, axis=2)
-        return bool(pair_dists.max() <= self.consistency_window)
+
+        # Radius-relative bound. Reference = largest existing cluster radius,
+        # so the acceptance region scales with the problem's natural cluster
+        # scale, not an absolute constant tuned for one geometry.
+        reference_radius = max(self._radii)
+        bound = self.consistency_window * reference_radius
+        return bool(pair_dists.max() <= bound)
 
     # ------------------------------------------------------------------
     # Internal: cluster spawn + LRU eviction
@@ -524,7 +564,7 @@ class NCMDiscriminator:
     def _spawn_cluster(self) -> int:
         """Create a new cluster from the pending queue; LRU-evict if capped."""
         P = np.stack(list(self._pending), axis=0)
-        new_centroid = self._l2_normalize(P.mean(axis=0))
+        new_centroid = self._maybe_normalize(P.mean(axis=0))
         distances = np.linalg.norm(P - new_centroid, axis=1)
         new_radius = max(
             float(np.percentile(distances, self.radius_percentile)),
@@ -573,6 +613,14 @@ class NCMDiscriminator:
             return v
         return v / n
 
+    def _maybe_normalize(self, v: np.ndarray) -> np.ndarray:
+        """
+        Apply L2 normalization only when operating on unit-sphere latents.
+        For raw-scale scalar signals (recon_error), returns the input unchanged
+        so the centroid retains its physical magnitude.
+        """
+        return self._l2_normalize(v) if self.l2_normalize else np.asarray(v, dtype=np.float32)
+
     # ------------------------------------------------------------------
     # Serialization — checkpoint and resume
     # ------------------------------------------------------------------
@@ -594,6 +642,7 @@ class NCMDiscriminator:
                 "max_clusters": int(self.max_clusters),
                 "radius_percentile": float(self.radius_percentile),
                 "min_radius": float(self.min_radius),
+                "l2_normalize": bool(self.l2_normalize),
                 "use_leaky_decay": bool(self.use_leaky_decay),
             },
             # Cluster state (lists of arrays / scalars)

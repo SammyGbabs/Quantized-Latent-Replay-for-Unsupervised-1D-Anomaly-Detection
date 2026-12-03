@@ -56,16 +56,23 @@ def build_dataset(args):
         ds = MIMIIDataset(
             root=args.data_root,
             normal_only=True,
+            machine_types=args.machine_types,   # None → all 4 types
         )
         in_channels = 64  # mel bins
         return ds, in_channels
 
     if args.dataset == "skab":
+        # For the QLR drift scenario we want the AE pretrained on a SINGLE
+        # regime (e.g. anomaly-free) so that later regimes are genuinely
+        # novel at deployment time. SKABDataset's normalization fit needs
+        # anomaly-free samples to be in `files`, so when the user restricts
+        # to --subsets anomaly-free the fit still succeeds (same source).
         ds = SKABDataset(
             root=args.data_root,
             window_size=args.window_size,
             stride=args.stride,
             normal_only=True,
+            subsets=args.subsets,               # None → all subsets
         )
         in_channels = 8   # sensor columns
         return ds, in_channels
@@ -290,6 +297,23 @@ def main():
         help="SKAB window stride (default 64 for overlapping windows during "
              "training — boosts sample count above the stride=256 non-overlapping "
              "baseline). Ignored for MIMII.",
+    )
+    parser.add_argument(
+        "--subsets", nargs="+", default=None,
+        help="SKAB: whitelist of top-level subsets to include "
+             "(e.g. --subsets anomaly-free). None = all. Ignored for MIMII. "
+             "Use `--subsets anomaly-free` to pretrain a drift-ready AE "
+             "whose encoder has only seen the pretrain regime.",
+    )
+
+    # MIMII-only
+    parser.add_argument(
+        "--machine-types", nargs="+", default=None,
+        choices=["fan", "pump", "slider", "valve"],
+        help="MIMII: whitelist of machine types to include "
+             "(e.g. --machine-types fan). None = all 4. Ignored for SKAB. "
+             "Use `--machine-types fan` to pretrain a drift-ready AE whose "
+             "encoder has only seen the pretrain regime.",
     )
 
     # Model

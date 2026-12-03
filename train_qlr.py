@@ -647,8 +647,16 @@ def main():
     p.add_argument("--stride", type=int, default=256)
 
     # Replay buffer
+    # Default primary config: capacity=500 at 4-bit → ~316 KB buffer.
+    # Chosen 2026-12-03 after smoke test showed 8-bit × 500 = 621 KB
+    # exceeds the 256 KB primary budget by 2.4×. 4-bit preserves the
+    # replay-sample count (more interesting continual-learning dynamics)
+    # and fits a realistic Cortex-M7 deployment with modest external
+    # SRAM. The bit-width ablation then reports 2/4/8 at the same
+    # capacity, and the capacity ablation reports 100/250/500 at 8-bit
+    # for the strict 256 KB primary. See research log §5 for rationale.
     p.add_argument("--buffer-capacity", type=int, default=500)
-    p.add_argument("--bit-width", type=int, choices=[2, 4, 8], default=8)
+    p.add_argument("--bit-width", type=int, choices=[2, 4, 8], default=4)
     p.add_argument("--replay-policy", choices=["fifo", "reservoir", "two_tier"],
                    default="two_tier")
     p.add_argument("--recent-fraction", type=float, default=0.2)

@@ -239,6 +239,11 @@ def adaptation_step(
         # Not enough in the buffer to replay — skip this adaptation
         return {"steps": 0, "loss_start": None, "loss_end": None, "skipped": True}
 
+    if n_steps <= 0:
+        # Explicit no-op adaptation: used by the STATIC-baseline run
+        # (same pipeline, no decoder updates) for QLR-vs-static comparison.
+        return {"steps": 0, "loss_start": None, "loss_end": None, "skipped": True}
+
     model.train()
     # Only decoder parameters are trainable (encoder frozen elsewhere;
     # we also set requires_grad=False on encoder parameters during setup).

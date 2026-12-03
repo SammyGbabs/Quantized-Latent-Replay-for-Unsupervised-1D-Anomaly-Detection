@@ -522,6 +522,81 @@ class QuantizedReplayBuffer:
             latent_shape=self.latent_shape,
         )
 
+    # ------------------------------------------------------------------
+    # Serialization — checkpoint and resume
+    # ------------------------------------------------------------------
+
+    def state_dict(self) -> dict:
+        """
+        Return a complete snapshot of buffer state for checkpointing.
+        Includes the config so load_state_dict can validate compatibility.
+        """
+        return {
+            "config": {
+                "latent_shape": tuple(self.latent_shape),
+                "capacity": int(self.capacity),
+                "bit_width": int(self.bit_width),
+                "policy": str(self.policy),
+                "recent_fraction": float(self.recent_fraction),
+                "use_normalcy_gate": bool(self.use_normalcy_gate),
+                "gate_percentile": float(self.gate_percentile),
+                "gate_window": int(self.gate_window),
+                "gate_warmup": int(self.gate_warmup),
+            },
+            # Numpy arrays — copied to detach from internal state
+            "packed": self._packed.copy(),
+            "scales": self._scales.copy(),
+            "mins": self._mins.copy(),
+            "valid": self._valid.copy(),
+            # Policy state
+            "fifo_head": int(self._fifo_head),
+            "recent_capacity": int(self._recent_capacity),
+            "longterm_capacity": int(self._longterm_capacity),
+            "seen_in_fifo": int(self._seen_in_fifo),
+            "seen_in_longterm": int(self._seen_in_longterm),
+            "total_adds": int(self._total_adds),
+            "accepted": int(self._accepted),
+            # Gate state
+            "error_window": list(self._error_window),
+            # RNG state — preserves exact reproducibility across resume
+            "rng_state": self._rng.bit_generator.state,
+        }
+
+    def load_state_dict(self, state: dict, strict: bool = True) -> None:
+        """
+        Restore state from a state_dict produced by state_dict().
+
+        If strict=True (default), validates that the saved config matches
+        the current buffer's config — prevents accidentally loading a
+        checkpoint from a different experimental configuration.
+        """
+        if strict:
+            for k, expected in state["config"].items():
+                actual = getattr(self, k)
+                if k == "latent_shape":
+                    actual = tuple(actual)
+                    expected = tuple(expected)
+                if actual != expected:
+                    raise ValueError(
+                        f"Buffer config mismatch on reload: "
+                        f"saved {k}={expected!r}, current {k}={actual!r}. "
+                        f"Pass strict=False to override (risky)."
+                    )
+
+        self._packed = np.asarray(state["packed"], dtype=np.uint8).copy()
+        self._scales = np.asarray(state["scales"], dtype=np.float32).copy()
+        self._mins = np.asarray(state["mins"], dtype=np.float32).copy()
+        self._valid = np.asarray(state["valid"], dtype=bool).copy()
+        self._fifo_head = int(state["fifo_head"])
+        self._recent_capacity = int(state["recent_capacity"])
+        self._longterm_capacity = int(state["longterm_capacity"])
+        self._seen_in_fifo = int(state["seen_in_fifo"])
+        self._seen_in_longterm = int(state["seen_in_longterm"])
+        self._total_adds = int(state["total_adds"])
+        self._accepted = int(state["accepted"])
+        self._error_window = deque(state["error_window"], maxlen=self.gate_window)
+        self._rng.bit_generator.state = state["rng_state"]
+
 
 # -------------------------------------------------------------------
 # Quick sanity check — run this file directly
@@ -575,6 +650,45 @@ if __name__ == "__main__":
         print(f"    payload:      {mb['packed_payload_bytes']:,} bytes")
         print(f"    metadata:     {mb['per_sample_metadata_bytes']:,} bytes")
         print(f"    bytes/sample: {mb['bytes_per_sample_amortized']:.1f}")
+
+    # ---- state_dict / load_state_dict round-trip test ----
+    print("\n--- checkpoint round-trip test (state_dict → load_state_dict) ---")
+    buf_a = QuantizedReplayBuffer(
+        latent_shape=latent_shape, capacity=50, bit_width=4,
+        policy="two_tier", use_normalcy_gate=True, seed=7,
+    )
+    # Push some real data + errors through
+    for i in range(80):
+        z = torch.randn(*latent_shape)
+        e = float(np.random.exponential(1.0)) if i % 15 else float(np.random.exponential(20.0))
+        buf_a.add(z, reconstruction_error=e)
+
+    # Snapshot state and construct a fresh buffer of identical config
+    saved = buf_a.state_dict()
+    buf_b = QuantizedReplayBuffer(
+        latent_shape=latent_shape, capacity=50, bit_width=4,
+        policy="two_tier", use_normalcy_gate=True, seed=99,  # different seed
+    )
+    buf_b.load_state_dict(saved)
+
+    # Compare: sampling from both should give identical latents (deterministic after load)
+    samples_a = buf_a.sample(16).numpy()
+    samples_b = buf_b.sample(16).numpy()
+    samples_match = np.allclose(samples_a, samples_b)
+    stats_match = buf_a.stats() == buf_b.stats()
+    print(f"  samples identical after load: {samples_match}  (expected: True)")
+    print(f"  stats identical after load:   {stats_match}  (expected: True)")
+
+    # Reject on config mismatch
+    buf_wrong = QuantizedReplayBuffer(
+        latent_shape=latent_shape, capacity=50, bit_width=8,  # wrong bit_width
+        policy="two_tier", use_normalcy_gate=True, seed=7,
+    )
+    try:
+        buf_wrong.load_state_dict(saved, strict=True)
+        print("  strict mismatch detection: FAILED (no error raised)")
+    except ValueError as e:
+        print(f"  strict mismatch detection: OK ({str(e).split('.')[0][:60]}...)")
 
     # Round-trip accuracy check: compare reconstructed vs original.
     print("\n--- round-trip accuracy at 4-bit ---")

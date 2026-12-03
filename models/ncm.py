@@ -573,6 +573,74 @@ class NCMDiscriminator:
             return v
         return v / n
 
+    # ------------------------------------------------------------------
+    # Serialization — checkpoint and resume
+    # ------------------------------------------------------------------
+
+    def state_dict(self) -> dict:
+        """
+        Complete snapshot of NCM state for checkpointing. Includes the
+        config so load_state_dict can validate compatibility.
+        """
+        return {
+            "config": {
+                "latent_dim": int(self.latent_dim),
+                "novelty_threshold": float(self.novelty_threshold),
+                "min_count": float(self.min_count),
+                "consistency_window": float(self.consistency_window),
+                "w_novel": float(self.w_novel),
+                "w_normal": float(self.w_normal),
+                "max_pending": int(self.max_pending),
+                "max_clusters": int(self.max_clusters),
+                "radius_percentile": float(self.radius_percentile),
+                "min_radius": float(self.min_radius),
+                "use_leaky_decay": bool(self.use_leaky_decay),
+            },
+            # Cluster state (lists of arrays / scalars)
+            "centroids": [c.copy() for c in self._centroids],
+            "radii": [float(r) for r in self._radii],
+            "member_counts": [int(m) for m in self._member_counts],
+            "last_updated": [int(u) for u in self._last_updated],
+            # Pending state
+            "pending": [p.copy() for p in self._pending],
+            "pending_counter": float(self._pending_counter),
+            # Bookkeeping
+            "tick": int(self._tick),
+            "n_observations": int(self._n_observations),
+            "n_spawns": int(self._n_spawns),
+            "spawn_history": list(self._spawn_history),
+        }
+
+    def load_state_dict(self, state: dict, strict: bool = True) -> None:
+        """
+        Restore state from state_dict(). strict=True validates config match.
+        """
+        if strict:
+            for k, expected in state["config"].items():
+                actual = getattr(self, k)
+                if actual != expected:
+                    raise ValueError(
+                        f"NCM config mismatch on reload: "
+                        f"saved {k}={expected!r}, current {k}={actual!r}. "
+                        f"Pass strict=False to override (risky)."
+                    )
+
+        self._centroids = [
+            np.asarray(c, dtype=np.float32).copy() for c in state["centroids"]
+        ]
+        self._radii = [float(r) for r in state["radii"]]
+        self._member_counts = [int(m) for m in state["member_counts"]]
+        self._last_updated = [int(u) for u in state["last_updated"]]
+        self._pending = deque(
+            [np.asarray(p, dtype=np.float32).copy() for p in state["pending"]],
+            maxlen=self.max_pending,
+        )
+        self._pending_counter = float(state["pending_counter"])
+        self._tick = int(state["tick"])
+        self._n_observations = int(state["n_observations"])
+        self._n_spawns = int(state["n_spawns"])
+        self._spawn_history = list(state["spawn_history"])
+
 
 # -------------------------------------------------------------------
 # Sanity test — run this file directly
@@ -712,6 +780,55 @@ if __name__ == "__main__":
     print(f"  max_clusters=10, max_pending=20, latent_dim=16")
     print(f"  memory_bytes: {final.memory_bytes} ({final.memory_bytes/1024:.2f} KB)")
     print(f"  expected ~2 KB: 10×(16×4+12) + 20×16×4 = {10*(16*4+12) + 20*16*4}")
+
+    # --- Test 8: state_dict / load_state_dict round-trip ---
+    print("\n--- Test 8: checkpoint round-trip (state_dict → load_state_dict) ---")
+    ncm_a = NCMDiscriminator.cold_start(
+        train_latents,
+        novelty_threshold=2.0, min_count=15, consistency_window=1.5,
+    )
+    # Push coherent drift to force a spawn, then some scattered obs
+    for z in _make_synthetic_cluster(center_B, radius=0.05, n=30, rng=rng):
+        ncm_a.observe(z)
+    for z in rng.normal(0, 1, size=(10, D)):
+        ncm_a.observe(z / np.linalg.norm(z))
+
+    saved = ncm_a.state_dict()
+    # Fresh instance with matching config
+    ncm_b = NCMDiscriminator.cold_start(
+        train_latents,
+        novelty_threshold=2.0, min_count=15, consistency_window=1.5,
+    )
+    ncm_b.load_state_dict(saved)
+
+    state_a = ncm_a.state_dict()
+    state_b = ncm_b.state_dict()
+    centroids_match = all(
+        np.allclose(ca, cb)
+        for ca, cb in zip(state_a["centroids"], state_b["centroids"])
+    )
+    pending_match = all(
+        np.allclose(pa, pb) for pa, pb in zip(state_a["pending"], state_b["pending"])
+    )
+    scalars_match = all(
+        state_a[k] == state_b[k]
+        for k in ("radii", "pending_counter", "tick", "n_observations", "n_spawns")
+    )
+    print(f"  centroids match:      {centroids_match}  (expected: True)")
+    print(f"  pending match:        {pending_match}  (expected: True)")
+    print(f"  scalar state match:   {scalars_match}  (expected: True)")
+
+    # Strict mismatch detection
+    ncm_wrong = NCMDiscriminator.cold_start(
+        train_latents,
+        novelty_threshold=3.0,  # different!
+        min_count=15, consistency_window=1.5,
+    )
+    try:
+        ncm_wrong.load_state_dict(saved, strict=True)
+        print("  strict mismatch detection: FAILED (no error raised)")
+    except ValueError as e:
+        print(f"  strict mismatch detection: OK ({str(e).split('.')[0][:60]}...)")
 
     print("\n" + "=" * 70)
     print("NCM sanity check complete.")

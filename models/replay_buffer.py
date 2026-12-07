@@ -181,6 +181,9 @@ class QuantizedReplayBuffer:
         gate_warmup: int = 50,
         device: str = "cpu",
         seed: int = 0,
+        # ---- Optional paired input-proxy storage (added 2026-12-07) ----
+        proxy_shape: Optional[Tuple[int, ...]] = None,
+        proxy_bit_width: int = 2,
     ):
         # ---- Validate ----
         if policy not in self.VALID_POLICIES:
@@ -195,6 +198,10 @@ class QuantizedReplayBuffer:
             raise ValueError(
                 f"gate_percentile must be in (0, 100); got {gate_percentile}"
             )
+        if proxy_shape is not None and proxy_bit_width not in (2, 4, 8):
+            raise ValueError(
+                f"proxy_bit_width must be 2, 4, or 8; got {proxy_bit_width}"
+            )
 
         self.latent_shape = tuple(latent_shape)
         self.capacity = capacity
@@ -207,7 +214,13 @@ class QuantizedReplayBuffer:
         self.gate_warmup = gate_warmup
         self.device = device
 
-        # ---- Storage ----
+        # Proxy config (None → proxy storage disabled, buffer behaves as before)
+        self.proxy_shape: Optional[Tuple[int, ...]] = (
+            tuple(proxy_shape) if proxy_shape is not None else None
+        )
+        self.proxy_bit_width = int(proxy_bit_width)
+
+        # ---- Storage (latent) ----
         self._n_values = int(np.prod(self.latent_shape))
         # Packed bytes per sample at the chosen bit_width (ceiling division)
         self._packed_bytes_per_sample = math.ceil(self._n_values * bit_width / 8)
@@ -219,6 +232,29 @@ class QuantizedReplayBuffer:
         self._scales = np.zeros(capacity, dtype=np.float32)
         self._mins = np.zeros(capacity, dtype=np.float32)
         self._valid = np.zeros(capacity, dtype=bool)
+
+        # ---- Storage (proxy, optional) ----
+        # Parallel storage keyed by the same slot index as latents. Slot i's
+        # proxy is always the proxy that was paired with slot i's latent at
+        # buffer-add time. Policy methods never need to know about proxies —
+        # they just call _store_at(slot, latent, x_proxy) and the storage
+        # layer handles the pairing.
+        if self.proxy_shape is not None:
+            self._proxy_n_values = int(np.prod(self.proxy_shape))
+            self._proxy_packed_bytes_per_sample = math.ceil(
+                self._proxy_n_values * self.proxy_bit_width / 8
+            )
+            self._proxy_packed = np.zeros(
+                (capacity, self._proxy_packed_bytes_per_sample), dtype=np.uint8
+            )
+            self._proxy_scales = np.zeros(capacity, dtype=np.float32)
+            self._proxy_mins = np.zeros(capacity, dtype=np.float32)
+        else:
+            self._proxy_n_values = 0
+            self._proxy_packed_bytes_per_sample = 0
+            self._proxy_packed = None
+            self._proxy_scales = None
+            self._proxy_mins = None
 
         # ---- Policy state ----
         # FIFO: head pointer for the next write.
@@ -266,18 +302,29 @@ class QuantizedReplayBuffer:
         payload = self.capacity * self._packed_bytes_per_sample
         metadata = self.capacity * 8               # float32 scale + float32 min
         validity = math.ceil(self.capacity / 8)    # 1 bit per slot
-        return payload + metadata + validity
+        proxy_total = 0
+        if self.proxy_shape is not None:
+            proxy_payload = self.capacity * self._proxy_packed_bytes_per_sample
+            proxy_metadata = self.capacity * 8     # float32 proxy_scale + proxy_min
+            proxy_total = proxy_payload + proxy_metadata
+        return payload + metadata + validity + proxy_total
 
     @property
     def memory_breakdown(self) -> dict:
         """Memory footprint broken down by component. Useful for the paper table."""
-        return {
+        breakdown = {
             "packed_payload_bytes": self.capacity * self._packed_bytes_per_sample,
             "per_sample_metadata_bytes": self.capacity * 8,
             "validity_bitmap_bytes": math.ceil(self.capacity / 8),
-            "total_bytes": self.memory_bytes,
-            "bytes_per_sample_amortized": self.memory_bytes / self.capacity,
         }
+        if self.proxy_shape is not None:
+            breakdown["proxy_payload_bytes"] = (
+                self.capacity * self._proxy_packed_bytes_per_sample
+            )
+            breakdown["proxy_metadata_bytes"] = self.capacity * 8
+        breakdown["total_bytes"] = self.memory_bytes
+        breakdown["bytes_per_sample_amortized"] = self.memory_bytes / self.capacity
+        return breakdown
 
     def stats(self) -> dict:
         """Operational stats for logging / debugging."""
@@ -297,12 +344,37 @@ class QuantizedReplayBuffer:
         self,
         latent: torch.Tensor,
         reconstruction_error: Optional[float] = None,
+        x_proxy: Optional[torch.Tensor] = None,
     ) -> bool:
         """
         Add a single latent to the buffer. Returns True if stored, False if
         rejected (gate reject, or reservoir probability).
+
+        x_proxy (optional): the low-resolution input proxy to store alongside
+        this latent. Required when the buffer was constructed with a
+        non-None proxy_shape; must match that shape. Ignored if proxy_shape
+        is None. See autoencoder.downsample_to_proxy() for the shape contract.
         """
         self._total_adds += 1
+
+        # ---- Proxy shape validation (fail-fast so adds don't silently drop) ----
+        if self.proxy_shape is not None:
+            if x_proxy is None:
+                raise ValueError(
+                    "Buffer was constructed with proxy_shape="
+                    f"{self.proxy_shape} but add() was called without x_proxy. "
+                    "Pass the downsampled input; see downsample_to_proxy()."
+                )
+            if tuple(x_proxy.shape) != self.proxy_shape:
+                raise ValueError(
+                    f"x_proxy shape {tuple(x_proxy.shape)} does not match "
+                    f"configured proxy_shape {self.proxy_shape}"
+                )
+        elif x_proxy is not None:
+            # Caller passed a proxy but the buffer isn't configured for it —
+            # silently ignore rather than error, so proxy-aware callers can
+            # also talk to proxy-disabled buffers.
+            x_proxy = None
 
         # ---- Normalcy gate ----
         if (
@@ -321,7 +393,7 @@ class QuantizedReplayBuffer:
             self._error_window.append(reconstruction_error)
 
         # ---- Policy-specific write ----
-        stored = self._write_by_policy(latent)
+        stored = self._write_by_policy(latent, x_proxy)
         if stored:
             self._accepted += 1
         return stored
@@ -373,19 +445,25 @@ class QuantizedReplayBuffer:
     # Policy-specific write logic
     # ------------------------------------------------------------------
 
-    def _write_by_policy(self, latent: torch.Tensor) -> bool:
+    def _write_by_policy(
+        self,
+        latent: torch.Tensor,
+        x_proxy: Optional[torch.Tensor] = None,
+    ) -> bool:
         if self.policy == "fifo":
             slot = self._fifo_head
             self._fifo_head = (self._fifo_head + 1) % self.capacity
             self._seen_in_fifo += 1
-            self._store_at(slot, latent)
+            self._store_at(slot, latent, x_proxy)
             return True
 
         if self.policy == "reservoir":
-            return self._reservoir_write(latent, slot_start=0, slot_end=self.capacity)
+            return self._reservoir_write(
+                latent, slot_start=0, slot_end=self.capacity, x_proxy=x_proxy,
+            )
 
         if self.policy == "two_tier":
-            return self._two_tier_write(latent)
+            return self._two_tier_write(latent, x_proxy)
 
         raise ValueError(f"Unreachable: unknown policy {self.policy}")
 
@@ -394,6 +472,7 @@ class QuantizedReplayBuffer:
         latent: torch.Tensor,
         slot_start: int,
         slot_end: int,
+        x_proxy: Optional[torch.Tensor] = None,
     ) -> bool:
         """
         Classic Vitter reservoir sampling over slots [slot_start, slot_end).
@@ -407,42 +486,55 @@ class QuantizedReplayBuffer:
         # First `tier_capacity` items fill the tier.
         if offered <= tier_capacity:
             slot = slot_start + (offered - 1)
-            self._store_at(slot, latent)
+            self._store_at(slot, latent, x_proxy)
             return True
 
         # Thereafter, replace with probability tier_capacity / offered.
         if self._rng.random() < tier_capacity / offered:
             slot = slot_start + self._rng.integers(0, tier_capacity)
-            self._store_at(int(slot), latent)
+            self._store_at(int(slot), latent, x_proxy)
             return True
 
         return False
 
-    def _two_tier_write(self, latent: torch.Tensor) -> bool:
+    def _two_tier_write(
+        self,
+        latent: torch.Tensor,
+        x_proxy: Optional[torch.Tensor] = None,
+    ) -> bool:
         """
         Write to the FIFO tier. The item evicted from the FIFO tier (the oldest
         occupant of the slot we're about to overwrite) is offered to the
         reservoir tier via Vitter's rule — so the long-term tier eventually
         sees a representative sample of everything that passed through FIFO.
+
+        When proxy storage is enabled, the evicted latent's paired proxy is
+        evicted in lockstep and offered to the reservoir tier alongside it.
+        Pairing is preserved end-to-end.
         """
         slot = self._fifo_head  # 0 ≤ slot < _recent_capacity
 
-        # Capture the evicted item (if any) BEFORE overwriting it.
+        # Capture the evicted latent (and its paired proxy if any) BEFORE
+        # overwriting them.
         evicted_latent: Optional[torch.Tensor] = None
+        evicted_proxy: Optional[torch.Tensor] = None
         if self._valid[slot]:
             evicted_latent = self._load_slot(slot)
+            if self.proxy_shape is not None:
+                evicted_proxy = self._load_proxy_slot(slot)
 
         # Overwrite FIFO slot with the new item.
-        self._store_at(slot, latent)
+        self._store_at(slot, latent, x_proxy)
         self._fifo_head = (self._fifo_head + 1) % self._recent_capacity
         self._seen_in_fifo += 1
 
-        # Offer the evicted latent to the reservoir tier.
+        # Offer the evicted (latent, proxy) pair to the reservoir tier.
         if evicted_latent is not None and self._longterm_capacity > 0:
             self._reservoir_write(
                 evicted_latent,
                 slot_start=self._recent_capacity,
                 slot_end=self.capacity,
+                x_proxy=evicted_proxy,
             )
 
         return True
@@ -501,7 +593,12 @@ class QuantizedReplayBuffer:
     # Storage primitives
     # ------------------------------------------------------------------
 
-    def _store_at(self, slot: int, latent: torch.Tensor) -> None:
+    def _store_at(
+        self,
+        slot: int,
+        latent: torch.Tensor,
+        x_proxy: Optional[torch.Tensor] = None,
+    ) -> None:
         if tuple(latent.shape) != self.latent_shape:
             raise ValueError(
                 f"latent shape {tuple(latent.shape)} does not match configured "
@@ -513,6 +610,13 @@ class QuantizedReplayBuffer:
         self._mins[slot] = min_val
         self._valid[slot] = True
 
+        # Paired proxy storage (if enabled). add() has already validated shape.
+        if self.proxy_shape is not None and x_proxy is not None:
+            p_packed, p_scale, p_min = _quantize_tensor(x_proxy, self.proxy_bit_width)
+            self._proxy_packed[slot, : len(p_packed)] = p_packed
+            self._proxy_scales[slot] = p_scale
+            self._proxy_mins[slot] = p_min
+
     def _load_slot(self, slot: int) -> torch.Tensor:
         return _dequantize_tensor(
             packed=self._packed[slot],
@@ -521,6 +625,90 @@ class QuantizedReplayBuffer:
             bit_width=self.bit_width,
             latent_shape=self.latent_shape,
         )
+
+    def _load_proxy_slot(self, slot: int) -> torch.Tensor:
+        """Dequantize and return the proxy paired with the given slot."""
+        if self.proxy_shape is None:
+            raise RuntimeError(
+                "Buffer was not constructed with proxy storage "
+                "(proxy_shape=None)"
+            )
+        return _dequantize_tensor(
+            packed=self._proxy_packed[slot],
+            scale=float(self._proxy_scales[slot]),
+            min_val=float(self._proxy_mins[slot]),
+            bit_width=self.proxy_bit_width,
+            latent_shape=self.proxy_shape,
+        )
+
+    # ------------------------------------------------------------------
+    # Paired sampling for adaptation (added 2026-12-07)
+    # ------------------------------------------------------------------
+
+    def sample_with_proxy(
+        self,
+        n: int,
+        with_replacement: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Sample n (latent, proxy) pairs for use by the QLR adaptation step.
+
+        Returns:
+            (z_batch, proxy_batch):
+              z_batch:     (n, *latent_shape)  float32, on self.device
+              proxy_batch: (n, *proxy_shape)   float32, on self.device
+        Raises RuntimeError if buffer is empty OR if proxy storage was
+        not enabled in the constructor.
+        """
+        if self.proxy_shape is None:
+            raise RuntimeError(
+                "sample_with_proxy() requires buffer constructed with "
+                "proxy_shape; got proxy_shape=None"
+            )
+
+        valid_indices = np.flatnonzero(self._valid)
+        if len(valid_indices) == 0:
+            raise RuntimeError("Replay buffer is empty; cannot sample.")
+
+        if self.policy == "two_tier":
+            # Use the same two-tier sampling logic as sample() so proxy and
+            # z pairs are drawn from the same tier distribution. Reproduce
+            # it here rather than factor it out, to keep the diff narrow.
+            recent_mask = valid_indices < self._recent_capacity
+            recent_valid = valid_indices[recent_mask]
+            longterm_valid = valid_indices[~recent_mask]
+            n_recent = len(recent_valid); n_long = len(longterm_valid)
+            total = n_recent + n_long
+            n_from_recent = (
+                int(round(n * n_recent / total)) if total > 0 else 0
+            )
+            n_from_long = n - n_from_recent
+
+            chosen = []
+            if n_from_recent > 0 and n_recent > 0:
+                replace = with_replacement or n_from_recent > n_recent
+                chosen.extend(self._rng.choice(
+                    recent_valid, size=n_from_recent, replace=replace,
+                ).tolist())
+            if n_from_long > 0 and n_long > 0:
+                replace = with_replacement or n_from_long > n_long
+                chosen.extend(self._rng.choice(
+                    longterm_valid, size=n_from_long, replace=replace,
+                ).tolist())
+            # Make up any shortfall (empty tier) from whatever is available.
+            while len(chosen) < n:
+                chosen.append(int(self._rng.choice(valid_indices)))
+        else:
+            replace = with_replacement or n > len(valid_indices)
+            chosen = self._rng.choice(
+                valid_indices, size=n, replace=replace,
+            ).tolist()
+
+        z_list = [self._load_slot(int(s)) for s in chosen]
+        p_list = [self._load_proxy_slot(int(s)) for s in chosen]
+        z_batch = torch.stack(z_list).to(self.device)
+        p_batch = torch.stack(p_list).to(self.device)
+        return z_batch, p_batch
 
     # ------------------------------------------------------------------
     # Serialization — checkpoint and resume
@@ -531,7 +719,7 @@ class QuantizedReplayBuffer:
         Return a complete snapshot of buffer state for checkpointing.
         Includes the config so load_state_dict can validate compatibility.
         """
-        return {
+        state = {
             "config": {
                 "latent_shape": tuple(self.latent_shape),
                 "capacity": int(self.capacity),
@@ -542,6 +730,10 @@ class QuantizedReplayBuffer:
                 "gate_percentile": float(self.gate_percentile),
                 "gate_window": int(self.gate_window),
                 "gate_warmup": int(self.gate_warmup),
+                "proxy_shape": (
+                    tuple(self.proxy_shape) if self.proxy_shape is not None else None
+                ),
+                "proxy_bit_width": int(self.proxy_bit_width),
             },
             # Numpy arrays — copied to detach from internal state
             "packed": self._packed.copy(),
@@ -561,6 +753,12 @@ class QuantizedReplayBuffer:
             # RNG state — preserves exact reproducibility across resume
             "rng_state": self._rng.bit_generator.state,
         }
+        # Proxy storage arrays (only when proxy is enabled)
+        if self.proxy_shape is not None:
+            state["proxy_packed"] = self._proxy_packed.copy()
+            state["proxy_scales"] = self._proxy_scales.copy()
+            state["proxy_mins"] = self._proxy_mins.copy()
+        return state
 
     def load_state_dict(self, state: dict, strict: bool = True) -> None:
         """
@@ -573,9 +771,9 @@ class QuantizedReplayBuffer:
         if strict:
             for k, expected in state["config"].items():
                 actual = getattr(self, k)
-                if k == "latent_shape":
-                    actual = tuple(actual)
-                    expected = tuple(expected)
+                if k in ("latent_shape", "proxy_shape"):
+                    actual = tuple(actual) if actual is not None else None
+                    expected = tuple(expected) if expected is not None else None
                 if actual != expected:
                     raise ValueError(
                         f"Buffer config mismatch on reload: "
@@ -596,6 +794,12 @@ class QuantizedReplayBuffer:
         self._accepted = int(state["accepted"])
         self._error_window = deque(state["error_window"], maxlen=self.gate_window)
         self._rng.bit_generator.state = state["rng_state"]
+
+        # Proxy storage (when enabled in both this instance AND the checkpoint)
+        if self.proxy_shape is not None and "proxy_packed" in state:
+            self._proxy_packed = np.asarray(state["proxy_packed"], dtype=np.uint8).copy()
+            self._proxy_scales = np.asarray(state["proxy_scales"], dtype=np.float32).copy()
+            self._proxy_mins = np.asarray(state["proxy_mins"], dtype=np.float32).copy()
 
 
 # -------------------------------------------------------------------

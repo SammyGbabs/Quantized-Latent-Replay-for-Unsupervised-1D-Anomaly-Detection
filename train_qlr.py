@@ -71,9 +71,14 @@ from models.autoencoder import (
     count_parameters,
     memory_footprint_bytes,
     reconstruction_error,
+    downsample_to_proxy,
+    upsample_from_proxy,
 )
 from models.ncm import NCMDiscriminator
 from models.replay_buffer import QuantizedReplayBuffer
+
+# Optional import for type hints
+from typing import Optional
 
 
 # -------------------------------------------------------------------
@@ -227,42 +232,64 @@ def adaptation_step(
     device: str,
     n_replay: int = 32,
     n_steps: int = 10,
+    input_shape: Optional[tuple] = None,
 ) -> dict:
     """
-    When NCM spawns a new cluster, fine-tune the decoder on a mix of the
-    buffer's replayed latents. Encoder stays frozen (per the design in
-    the research log §3).
+    When NCM spawns a new cluster, fine-tune the decoder on buffer-replayed
+    samples. Encoder stays frozen.
 
-    Returns: {steps, loss_start, loss_end} for logging.
+    Loss variants (chosen automatically from buffer configuration):
+      - PRIMARY (proxy-enabled buffer): MSE(decoder(z), upsample(x_proxy))
+        The proxy is a low-resolution version of the original input stored
+        alongside z at buffer-add time; it gives the decoder a real
+        reconstruction target. See research log §3 (2026-12-07).
+      - FALLBACK (no proxy): MSE(encoder(decoder(z)), z) — roundtrip
+        consistency. Known to be a no-op at the pretrained fixed point;
+        kept only so a buffer configured without proxy still runs.
+        See research log §3 (2026-12-03) for why this is unused as primary.
+
+    Args:
+        input_shape: full input shape (C_full, L_full) for upsampling the
+            proxy back to. Required when the buffer has proxy storage.
+
+    Returns: {steps, loss_start, loss_end, loss_mode} for logging.
     """
     if len(buffer) < n_replay:
         # Not enough in the buffer to replay — skip this adaptation
-        return {"steps": 0, "loss_start": None, "loss_end": None, "skipped": True}
+        return {"steps": 0, "loss_start": None, "loss_end": None,
+                "loss_mode": None, "skipped": True}
 
     if n_steps <= 0:
         # Explicit no-op adaptation: used by the STATIC-baseline run
         # (same pipeline, no decoder updates) for QLR-vs-static comparison.
-        return {"steps": 0, "loss_start": None, "loss_end": None, "skipped": True}
+        return {"steps": 0, "loss_start": None, "loss_end": None,
+                "loss_mode": None, "skipped": True}
+
+    use_proxy = buffer.proxy_shape is not None
+    if use_proxy and input_shape is None:
+        raise ValueError(
+            "adaptation_step: input_shape is required when the buffer has "
+            "proxy storage (so the proxy can be upsampled back to full size)."
+        )
 
     model.train()
-    # Only decoder parameters are trainable (encoder frozen elsewhere;
-    # we also set requires_grad=False on encoder parameters during setup).
-
     losses = []
     for step in range(n_steps):
-        # Sample replay latents (dequantized float32 on device)
-        z_replay = buffer.sample(n_replay)  # (n_replay, *latent_shape)
-        # Reconstruct via decoder
-        x_hat_replay = model.decode(z_replay)
-        # Target = what the encoder would produce if we pushed x_hat through
-        # it again — but we don't have the original x. Train the decoder to
-        # reconstruct FROM the latent back to something the encoder would
-        # accept. Common proxy loss: decoder(z) should produce outputs whose
-        # re-encoding is close to z.
-        z_round = model.encode(x_hat_replay)
-        # Crop time-axis if needed to match
-        L = min(z_round.shape[-1], z_replay.shape[-1])
-        loss = criterion(z_round[..., :L], z_replay[..., :L])
+        if use_proxy:
+            # PRIMARY path: proxy supervises the decoder.
+            z_replay, proxy_replay = buffer.sample_with_proxy(n_replay)
+            x_target = upsample_from_proxy(proxy_replay, full_shape=input_shape)
+            x_hat = model.decode(z_replay)
+            # Align the time axis — decoder may over/undershoot by 1 frame.
+            L = min(x_hat.shape[-1], x_target.shape[-1])
+            loss = criterion(x_hat[..., :L], x_target[..., :L])
+        else:
+            # FALLBACK path: roundtrip consistency (documented no-op).
+            z_replay = buffer.sample(n_replay)
+            x_hat_replay = model.decode(z_replay)
+            z_round = model.encode(x_hat_replay)
+            L = min(z_round.shape[-1], z_replay.shape[-1])
+            loss = criterion(z_round[..., :L], z_replay[..., :L])
 
         optimizer.zero_grad()
         loss.backward()
@@ -273,6 +300,7 @@ def adaptation_step(
         "steps": n_steps,
         "loss_start": losses[0],
         "loss_end": losses[-1],
+        "loss_mode": "proxy_mse" if use_proxy else "roundtrip_consistency",
         "skipped": False,
     }
 
@@ -394,18 +422,26 @@ def run(args):
             # Decoder weights (encoder stays frozen from pretrain)
             model.load_state_dict(ckpt_state["model_state"])
             # Buffer and NCM
+            _bcfg = ckpt_state["buffer_state"]["config"]
             buffer = QuantizedReplayBuffer(
-                latent_shape=tuple(ckpt_state["buffer_state"]["config"]["latent_shape"]),
-                capacity=ckpt_state["buffer_state"]["config"]["capacity"],
-                bit_width=ckpt_state["buffer_state"]["config"]["bit_width"],
-                policy=ckpt_state["buffer_state"]["config"]["policy"],
-                recent_fraction=ckpt_state["buffer_state"]["config"]["recent_fraction"],
-                use_normalcy_gate=ckpt_state["buffer_state"]["config"]["use_normalcy_gate"],
-                gate_percentile=ckpt_state["buffer_state"]["config"]["gate_percentile"],
-                gate_window=ckpt_state["buffer_state"]["config"]["gate_window"],
-                gate_warmup=ckpt_state["buffer_state"]["config"]["gate_warmup"],
+                latent_shape=tuple(_bcfg["latent_shape"]),
+                capacity=_bcfg["capacity"],
+                bit_width=_bcfg["bit_width"],
+                policy=_bcfg["policy"],
+                recent_fraction=_bcfg["recent_fraction"],
+                use_normalcy_gate=_bcfg["use_normalcy_gate"],
+                gate_percentile=_bcfg["gate_percentile"],
+                gate_window=_bcfg["gate_window"],
+                gate_warmup=_bcfg["gate_warmup"],
                 device=device,
                 seed=args.seed,
+                # Proxy fields default to None/2 for old checkpoints (pre-2026-12-07)
+                proxy_shape=(
+                    tuple(_bcfg["proxy_shape"])
+                    if _bcfg.get("proxy_shape") is not None
+                    else None
+                ),
+                proxy_bit_width=_bcfg.get("proxy_bit_width", 2),
             )
             buffer.load_state_dict(ckpt_state["buffer_state"])
 
@@ -445,6 +481,9 @@ def run(args):
 
         # Initialize buffer
         latent_shape = (ckpt["latent_channels"], _infer_latent_time_dim(model, pretrain_ds[0]["data"]))
+        # Proxy configuration (added 2026-12-07) — None disables proxy storage
+        # and the adaptation loss falls back to the (no-op) roundtrip form.
+        proxy_shape = tuple(args.proxy_shape) if args.proxy_shape else None
         buffer = QuantizedReplayBuffer(
             latent_shape=latent_shape,
             capacity=args.buffer_capacity,
@@ -455,9 +494,20 @@ def run(args):
             gate_percentile=args.gate_percentile,
             device=device,
             seed=args.seed,
+            proxy_shape=proxy_shape,
+            proxy_bit_width=args.proxy_bit_width,
         )
-        print(f"Buffer: capacity={args.buffer_capacity}, bits={args.bit_width}, "
-              f"policy={args.replay_policy}, memory={buffer.memory_bytes/1024:.1f} KB")
+        if proxy_shape is not None:
+            print(f"Buffer: capacity={args.buffer_capacity}, "
+                  f"z_bits={args.bit_width}, proxy_shape={proxy_shape}, "
+                  f"proxy_bits={args.proxy_bit_width}, "
+                  f"policy={args.replay_policy}, "
+                  f"memory={buffer.memory_bytes/1024:.1f} KB "
+                  f"({'; '.join(f'{k}={v/1024:.1f}KB' if 'bytes' in k else f'{k}={v}' for k, v in buffer.memory_breakdown.items() if 'proxy' in k)})")
+        else:
+            print(f"Buffer: capacity={args.buffer_capacity}, bits={args.bit_width}, "
+                  f"policy={args.replay_policy}, memory={buffer.memory_bytes/1024:.1f} KB "
+                  f"(no proxy — adaptation will be a no-op)")
 
         # Cold-start NCM from pretrain signal (primary: recon_error per log §3,
         # updated 2026-12-03 after smoke test v2 showed latent-distance signal
@@ -539,20 +589,39 @@ def run(args):
                 # Disable the buffer's internal recon gate for this ablation
             # elif args.filter_mode == "recon_only": fall through — buffer gate alone
 
-            # Add to buffer if filter passes
+            # Add to buffer if filter passes.
+            # When proxy storage is enabled, compute the downsampled input
+            # here (not in the buffer) so the autoencoder module owns the
+            # shape contract — buffer just stores what it's handed.
             if recon_ok:
-                buffer.add(z_raw.squeeze(0).cpu(), reconstruction_error=err)
+                if buffer.proxy_shape is not None:
+                    with torch.no_grad():
+                        x_proxy = downsample_to_proxy(
+                            x.squeeze(0), buffer.proxy_shape
+                        ).cpu()
+                    buffer.add(
+                        z_raw.squeeze(0).cpu(),
+                        reconstruction_error=err,
+                        x_proxy=x_proxy,
+                    )
+                else:
+                    buffer.add(z_raw.squeeze(0).cpu(), reconstruction_error=err)
 
             # Rolling AUC on labeled stream
             rolling_auc.update(err, label)
 
             # Adaptation trigger
+            # input_shape is the autoencoder's full input (C_full, L_full),
+            # needed so the proxy-based loss can upsample the stored proxy
+            # back to the target reconstruction shape.
+            _input_shape = (int(x.shape[-2]), int(x.shape[-1]))
             adapt_info = None
             if ncm_result["spawned_new_cluster"] and args.adaptation_trigger != "scheduled":
                 adapt_info = adaptation_step(
                     model, buffer, optimizer, criterion, device,
                     n_replay=args.adapt_n_replay,
                     n_steps=args.adapt_n_steps,
+                    input_shape=_input_shape,
                 )
                 # Freeze encoder again after adapt step (defensive)
                 for p in model.encoder.parameters():
@@ -565,6 +634,7 @@ def run(args):
                     model, buffer, optimizer, criterion, device,
                     n_replay=args.adapt_n_replay,
                     n_steps=args.adapt_n_steps,
+                    input_shape=_input_shape,
                 )
                 for p in model.encoder.parameters():
                     p.requires_grad = False
@@ -693,21 +763,37 @@ def main():
     p.add_argument("--stride", type=int, default=256)
 
     # Replay buffer
-    # Default primary config: capacity=500 at 4-bit → ~316 KB buffer.
-    # Chosen 2026-12-03 after smoke test showed 8-bit × 500 = 621 KB
-    # exceeds the 256 KB primary budget by 2.4×. 4-bit preserves the
-    # replay-sample count (more interesting continual-learning dynamics)
-    # and fits a realistic Cortex-M7 deployment with modest external
-    # SRAM. The bit-width ablation then reports 2/4/8 at the same
-    # capacity, and the capacity ablation reports 100/250/500 at 8-bit
-    # for the strict 256 KB primary. See research log §5 for rationale.
-    p.add_argument("--buffer-capacity", type=int, default=500)
-    p.add_argument("--bit-width", type=int, choices=[2, 4, 8], default=4)
+    # Default primary config: capacity=300, 2-bit z, 2-bit proxy (16×39).
+    # Chosen 2026-12-07 after audit (see log §3, 2026-12-07) showed that
+    # the earlier 4-bit × 500 default blew through 256 KB once proxy
+    # storage was added. Honest numbers:
+    #   z (16×79 at 2b) × 300 = 94.5 KB
+    #   proxy (16×39 at 2b) × 300 = 46.9 KB
+    #   metadata + bitmap ≈ 5 KB
+    #   + encoder/decoder 100 KB + NCM 4 KB = ~250 KB → fits 256 KB
+    # The bit-width × capacity × proxy-bit-width sweep is the paper's
+    # central ablation. Stretch config for M7F (512 KB): capacity=500,
+    # z 4-bit, proxy 2-bit.
+    p.add_argument("--buffer-capacity", type=int, default=300)
+    p.add_argument("--bit-width", type=int, choices=[2, 4, 8], default=2)
     p.add_argument("--replay-policy", choices=["fifo", "reservoir", "two_tier"],
                    default="two_tier")
     p.add_argument("--recent-fraction", type=float, default=0.2)
     p.add_argument("--disable-normalcy-gate", action="store_true")
     p.add_argument("--gate-percentile", type=float, default=95.0)
+
+    # Input-proxy storage (QLR adaptation target — added 2026-12-07)
+    p.add_argument("--proxy-shape", nargs="*", type=int, default=[16, 39],
+                   help="Shape of the low-res input proxy stored alongside z, "
+                        "as 'C L' (default '16 39' for MIMII log-mel; use "
+                        "'8 32' for SKAB). Pass '--proxy-shape' with no "
+                        "values to disable proxy storage — adaptation then "
+                        "falls back to the (no-op) roundtrip loss. See log "
+                        "§3 (2026-12-07).")
+    p.add_argument("--proxy-bit-width", type=int, choices=[2, 4, 8], default=2,
+                   help="Quantization bit-width for stored proxies, independent "
+                        "of --bit-width. The paper's richer bit-width story "
+                        "sweeps this and --bit-width as two separate knobs.")
 
     # NCM
     p.add_argument("--ncm-signal", choices=["recon_error", "latent"],

@@ -150,6 +150,91 @@ def reconstruction_error(x: torch.Tensor, x_hat: torch.Tensor) -> torch.Tensor:
     return ((x - x_hat) ** 2).flatten(1).mean(dim=1)
 
 
+# -------------------------------------------------------------------
+# Input-proxy helpers (added 2026-12-07 for QLR adaptation loss)
+# -------------------------------------------------------------------
+# A "proxy" is a low-resolution version of the input x, stored in the
+# replay buffer alongside the quantized latent z. At adaptation time,
+# the proxy serves as the reconstruction target for the decoder:
+#     loss = MSE( decoder(z), upsample(proxy) )
+#
+# Without a proxy, the QLR adaptation loss collapses to the roundtrip-
+# consistency form MSE(encoder(decoder(z)), z), which is a no-op at
+# the pretrained AE's fixed point (see research log §3, 2026-12-03).
+# The proxy gives the decoder a real reconstruction target so it can
+# learn to produce outputs for new regimes it hasn't seen.
+#
+# Proxy shape is a hyperparameter:
+#   MIMII default: (16, 39)  — 1/4 mel bins, 1/8 time frames
+#   SKAB default:  (8, 32)   — all 8 sensor channels, 1/8 time
+# Rationale: coarse enough to be cheap in memory, fine enough to retain
+# band-level / sensor-level structure that distinguishes regimes. See
+# research log §3 (2026-12-06 / 2026-12-07) for the shape discussion.
+
+
+def downsample_to_proxy(x: torch.Tensor, proxy_shape) -> torch.Tensor:
+    """
+    Downsample an input x to the proxy shape via adaptive average pooling.
+
+    Args:
+        x: input tensor of shape (B, C, L) or (C, L) — dataset-agnostic.
+           For MIMII: (B, 64, 313) log-mel.
+           For SKAB:  (B, 8, 256) sensor windows.
+        proxy_shape: target (C_proxy, L_proxy). Both axes are jointly
+            pooled via adaptive_avg_pool2d, so any output shape is valid.
+
+    Returns:
+        Proxy tensor of shape (B, C_proxy, L_proxy) or (C_proxy, L_proxy),
+        same dtype and device as x.
+    """
+    squeeze_batch = (x.dim() == 2)
+    if squeeze_batch:
+        x = x.unsqueeze(0)
+
+    C_out, L_out = proxy_shape
+
+    # Trick: treat (C, L) as (H, W) of a single-channel 2D image so one
+    # adaptive_avg_pool2d call handles both axes.
+    x_4d = x.unsqueeze(1)                                           # (B, 1, C, L)
+    pooled = F.adaptive_avg_pool2d(x_4d, (C_out, L_out))            # (B, 1, C_out, L_out)
+    out = pooled.squeeze(1)                                         # (B, C_out, L_out)
+
+    if squeeze_batch:
+        out = out.squeeze(0)
+    return out
+
+
+def upsample_from_proxy(proxy: torch.Tensor, full_shape) -> torch.Tensor:
+    """
+    Upsample a stored proxy back to the full input shape for use as the
+    reconstruction target during adaptation.
+
+    Args:
+        proxy: (B, C_proxy, L_proxy) or (C_proxy, L_proxy).
+        full_shape: target (C_full, L_full) matching the autoencoder's input.
+
+    Returns:
+        Upsampled tensor at the full shape, bilinearly interpolated.
+        Values outside the proxy's support are extrapolated smoothly, which
+        is fine for the adaptation loss (a soft target, not a hard label).
+    """
+    squeeze_batch = (proxy.dim() == 2)
+    if squeeze_batch:
+        proxy = proxy.unsqueeze(0)
+
+    C_full, L_full = full_shape
+
+    # Same (B, 1, C, L) trick to let one interpolate call handle both axes.
+    p_4d = proxy.unsqueeze(1)                                       # (B, 1, C_p, L_p)
+    up = F.interpolate(p_4d, size=(C_full, L_full), mode="bilinear",
+                       align_corners=False)                         # (B, 1, C_full, L_full)
+    out = up.squeeze(1)                                             # (B, C_full, L_full)
+
+    if squeeze_batch:
+        out = out.squeeze(0)
+    return out
+
+
 def count_parameters(model: nn.Module) -> int:
     """Count trainable parameters."""
     return sum(p.numel() for p in model.parameters() if p.requires_grad)

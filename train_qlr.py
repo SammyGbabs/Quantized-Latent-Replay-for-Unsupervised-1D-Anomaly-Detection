@@ -305,6 +305,25 @@ def adaptation_step(
     }
 
 
+def _log_adapt(step: int, trigger: str, info: dict, buf_len: int) -> None:
+    """
+    One-line unconditional print for every adaptation event. Prevents the
+    silent-skip failure mode where adapt returns early on a small buffer
+    and we never see it. See research log §3 (2026-12-07 correction).
+    """
+    if info.get("skipped"):
+        reason = ("buffer_too_small"
+                  if buf_len < 1  # placeholder; real reason inferred from caller
+                  else "n_steps<=0_or_buffer_too_small")
+        print(f"[adapt @ step {step} | {trigger}] SKIPPED "
+              f"(buf={buf_len}, reason={reason})")
+    else:
+        print(f"[adapt @ step {step} | {trigger}] "
+              f"mode={info['loss_mode']} steps={info['steps']} "
+              f"loss {info['loss_start']:.6f} -> {info['loss_end']:.6f} "
+              f"(buf={buf_len})")
+
+
 # -------------------------------------------------------------------
 # Rolling AUC (for logging during streaming)
 # -------------------------------------------------------------------
@@ -626,6 +645,9 @@ def run(args):
                 # Freeze encoder again after adapt step (defensive)
                 for p in model.encoder.parameters():
                     p.requires_grad = False
+                # Unconditional visibility — spawn-triggered adapts are rare
+                # enough that we never want them hiding between log_every ticks.
+                _log_adapt(step, "spawn", adapt_info, len(buffer))
 
             # Scheduled adaptation (ablation path)
             if (args.adaptation_trigger in ("scheduled", "both")
@@ -638,6 +660,7 @@ def run(args):
                 )
                 for p in model.encoder.parameters():
                     p.requires_grad = False
+                _log_adapt(step, "scheduled", adapt_info_s, len(buffer))
                 if adapt_info is None:
                     adapt_info = adapt_info_s
 

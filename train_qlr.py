@@ -852,9 +852,19 @@ def main():
     p.add_argument("--adaptation-trigger", choices=["drift", "scheduled", "both"],
                    default="drift")
     p.add_argument("--scheduled-adapt-every", type=int, default=500)
-    p.add_argument("--adapt-n-replay", type=int, default=32)
+    # Default `adapt-n-replay=16` chosen 2026-12-07: previous 32 caused the
+    # first (spawn-triggered) adaptation at step 19 to silently skip because
+    # the buffer had only ~18 samples at that point. 16 lets the first spawn
+    # actually fire. See research log §3 (2026-12-07 correction).
+    p.add_argument("--adapt-n-replay", type=int, default=16)
     p.add_argument("--adapt-n-steps", type=int, default=10)
-    p.add_argument("--adaptation-lr", type=float, default=1e-4)
+    # Default `adaptation-lr=1e-3` chosen 2026-12-07 after an LR sweep over
+    # {5e-5, 1e-4, 5e-4, 1e-3}. At LR ≤ 1e-4 the decoder barely adapts and
+    # QLR ties or loses to static (−0.03 overall); at LR = 1e-3 QLR wins on
+    # all three MIMII regimes (+0.035 overall, positive per-regime Δ). The
+    # trend is monotonic in LR across the tested range. See log §3 + §5.4
+    # (2026-12-07) for the sweep numbers and interpretation.
+    p.add_argument("--adaptation-lr", type=float, default=1e-3)
 
     # Checkpointing
     p.add_argument("--output-dir", required=True)
